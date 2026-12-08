@@ -13,6 +13,7 @@
 #                         Also settable with WORKTREE_ROOT. Required.
 #   --min-age-hours N     leave worktrees with HEAD activity newer than N hours
 #                         (default 48)
+#   --pr-min-age-hours N  same, for worktrees matched by a merged PR (default 2)
 #   --apply               actually remove; without it nothing changes
 #
 # Environment:
@@ -23,7 +24,9 @@
 #
 # A worktree is removed only if ALL of these hold:
 #   1. its HEAD is contained in the remote default branch (origin/HEAD, else
-#      origin/main, else origin/master)
+#      origin/main, else origin/master), or its HEAD is exactly the last commit
+#      of a MERGED GitHub pull request (catches squash and rebase merges; needs
+#      the gh CLI, signed in)
 #   2. it has no changes; the only untracked paths allowed are node_modules
 #      and .next
 #   3. no commit or checkout in its HEAD log for --min-age-hours
@@ -33,14 +36,15 @@
 # in the main checkout are copied to the backup dir, which may hold secrets.
 # Branches are never deleted.
 #
-# Known limit: a branch merged by squash or rebase does not satisfy (1) and is
-# kept. That errs on the safe side.
+# Known limit: a squash or rebase merge with no GitHub PR, or with commits added
+# after the merge, does not satisfy (1) and is kept. That errs on the safe side.
 set -u
 
-usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ROOT="${WORKTREE_ROOT:-}"
 MIN_AGE_HOURS=48
+PR_MIN_AGE_HOURS=2
 BACKUP_ROOT="${PRUNE_WORKTREES_BACKUP:-$HOME/.prune-worktrees/backups}"
 REPORT_DIR="${PRUNE_WORKTREES_REPORTS:-$HOME/.prune-worktrees/reports}"
 MAX_BACKUP_KB=51200   # an ignored item bigger than this keeps its worktree untouched
@@ -52,13 +56,14 @@ while [ $# -gt 0 ]; do
     --apply) APPLY=1 ;;
     --root) shift; ROOT="${1:-}" ;;
     --min-age-hours) shift; MIN_AGE_HOURS="${1:-}" ;;
+    --pr-min-age-hours) shift; PR_MIN_AGE_HOURS="${1:-}" ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
 
-case "$MIN_AGE_HOURS" in ''|*[!0-9]*) echo "ERROR: --min-age-hours must be a whole number" >&2; exit 2 ;; esac
+case "$MIN_AGE_HOURS$PR_MIN_AGE_HOURS" in ''|*[!0-9]*) echo "ERROR: age options must be whole numbers" >&2; exit 2 ;; esac
 [ -n "$ROOT" ] || { echo "ERROR: --root DIR (or WORKTREE_ROOT) is required" >&2; usage >&2; exit 2; }
 [ -d "$ROOT" ] || { echo "ERROR: $ROOT does not exist" >&2; exit 1; }
 ROOT=$(cd "$ROOT" && pwd -P)
@@ -100,6 +105,14 @@ while IFS= read -r repo <&3; do
     [ -n "$ref" ] && git -C "$repo" rev-parse -q --verify "$ref" >/dev/null && { base=$ref; break; }
   done
   [ -n "$base" ] || { log "   no remote default branch: repo skipped"; continue; }
+  # Merged PRs as "sha number" of each PR's last commit.
+  slug=$(git -C "$repo" remote get-url origin 2>/dev/null | sed -nE 's#^.*github\.com[:/]([^/]+/[^/]+)$#\1#p' | sed 's#\.git$##')
+  : > "$TMP/prs"
+  if [ -n "$slug" ] && command -v gh >/dev/null; then
+    gh pr list -R "$slug" --state merged --limit 500 --json headRefOid,number \
+      --jq '.[] | "\(.headRefOid) \(.number)"' > "$TMP/prs" 2>/dev/null \
+      || { : > "$TMP/prs"; log "   warning: gh failed; only $base counts as merged"; }
+  fi
 
   while IFS= read -r w <&4; do
     n=${w#$ROOT/}
@@ -107,13 +120,19 @@ while IFS= read -r repo <&3; do
 
     # Without its own .git, git would answer for the parent repo: do not evaluate.
     [ -e "$w/.git" ] || { keep "broken entry or missing folder (check by hand)"; continue; }
-    git -C "$w" merge-base --is-ancestor HEAD "$base" 2>/dev/null || { keep "not merged into $base"; continue; }
+    hours=$MIN_AGE_HOURS; via=""
+    if ! git -C "$w" merge-base --is-ancestor HEAD "$base" 2>/dev/null; then
+      sha=$(git -C "$w" rev-parse HEAD 2>/dev/null)
+      pr=$(awk -v s="$sha" '$1==s {print $2; exit}' "$TMP/prs")
+      [ -n "$pr" ] || { keep "not merged into $base"; continue; }
+      hours=$PR_MIN_AGE_HOURS; via=" [PR #$pr merged]"
+    fi
     state=$(git -C "$w" status --porcelain) || { keep "git status failed"; continue; }
     [ -z "$(printf '%s\n' "$state" | grep -vE '^\?\? (.*/)?(node_modules|\.next)/?$' | grep -v '^$')" ] || { keep "has changes"; continue; }
     gd=$(git -C "$w" rev-parse --absolute-git-dir)
     [ ! -e "$gd/locked" ] || { keep "locked"; continue; }
     ts=$(mtime "$gd/logs/HEAD"); [ -n "$ts" ] || ts=$(mtime "$gd/HEAD")
-    [ $((NOW - ${ts:-0})) -ge $((MIN_AGE_HOURS * 3600)) ] || { keep "activity in the last ${MIN_AGE_HOURS} h"; continue; }
+    [ $((NOW - ${ts:-0})) -ge $((hours * 3600)) ] || { keep "activity in the last ${hours} h$via"; continue; }
     ! grep -qF -e "$w/" "$TMP/open" && ! awk -v w="$w" 'substr($0, length($0)-length(w)+1)==w {f=1} END {exit !f}' "$TMP/open" || { keep "in use by a process"; continue; }
 
     git -C "$w" status --porcelain --ignored -z | tr '\0' '\n' | sed -n 's/^!! //p' \
@@ -129,7 +148,7 @@ while IFS= read -r repo <&3; do
     ns=$(wc -l < "$TMP/tosave" | tr -d ' ')
 
     if [ $APPLY = 0 ]; then
-      log "   would remove $n  (would back up $ns ignored items)"; REMOVED=$((REMOVED+1)); continue
+      log "   would remove $n$via  (would back up $ns ignored items)"; REMOVED=$((REMOVED+1)); continue
     fi
 
     ok=1
@@ -141,7 +160,7 @@ while IFS= read -r repo <&3; do
     [ $ok = 1 ] || { keep "could not back up ignored files"; continue; }
 
     if git -C "$repo" worktree remove --force "$w" </dev/null 2>"$TMP/err"; then
-      log "   removed  $n  (backed up $ns)"; REMOVED=$((REMOVED+1))
+      log "   removed  $n$via  (backed up $ns)"; REMOVED=$((REMOVED+1))
     else
       log "   FAILED   $n - $(head -1 "$TMP/err")"; FAILED=$((FAILED+1))
     fi

@@ -38,7 +38,7 @@ Report both numbers (`df` and `diskutil`) and say they are approximate. GB "free
    scripts/prune-worktrees.sh --root ~/code            # simulate
    scripts/prune-worktrees.sh --root ~/code --apply    # remove
    ```
-   (`scripts/` is next to this file; resolve the real path from where the skill is installed.) A worktree is removed only if its HEAD is already in the remote default branch, it has no changes (only `node_modules`/`.next` untracked), it has been quiet for 48 h, no process has files open in it, and it is not locked. Ignored files that exist nowhere else (`.env` and friends) are copied to a backup folder first. Branches are never deleted. Squash/rebase merges are not recognized, so those worktrees stay.
+   (`scripts/` is next to this file; resolve the real path from where the skill is installed.) A worktree is removed only if its HEAD is already in the remote default branch (or is the last commit of a merged GitHub PR, so squash merges count), it has no changes (only `node_modules`/`.next` untracked), it has been quiet for 48 h (2 h when matched by a merged PR), no process has files open in it, and it is not locked. Ignored files that exist nowhere else (`.env` and friends) are copied to a backup folder first. Branches are never deleted. Squash/rebase merges are recognized through `gh` when the PR is merged and the worktree has nothing after it.
 2. **Caches** (`~/Library/Caches`: browser, Spotify, pip, Yarn, pnpm, Homebrew, node-gyp). Trash them; they regenerate. The browser can stay open.
 3. **`node_modules` and `.next`** in projects. Reinstall brings them back.
 4. **Downloads, Desktop, Python `.venv`, unused apps.** Review one by one. Compare duplicates by **content** (`diff -r`, `cmp`), not by name.
