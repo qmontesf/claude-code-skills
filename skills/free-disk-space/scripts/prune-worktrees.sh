@@ -121,11 +121,12 @@ while IFS= read -r repo <&3; do
     # Without its own .git, git would answer for the parent repo: do not evaluate.
     [ -e "$w/.git" ] || { keep "broken entry or missing folder (check by hand)"; continue; }
     hours=$MIN_AGE_HOURS; via=""
-    if ! git -C "$w" merge-base --is-ancestor HEAD "$base" 2>/dev/null; then
-      sha=$(git -C "$w" rev-parse HEAD 2>/dev/null)
-      pr=$(awk -v s="$sha" '$1==s {print $2; exit}' "$TMP/prs")
-      [ -n "$pr" ] || { keep "not merged into $base"; continue; }
+    sha=$(git -C "$w" rev-parse HEAD 2>/dev/null)
+    pr=$(awk -v s="$sha" '$1==s {print $2; exit}' "$TMP/prs")
+    if [ -n "$pr" ]; then
       hours=$PR_MIN_AGE_HOURS; via=" [PR #$pr merged]"
+    elif ! git -C "$w" merge-base --is-ancestor HEAD "$base" 2>/dev/null; then
+      keep "not merged into $base"; continue
     fi
     state=$(git -C "$w" status --porcelain) || { keep "git status failed"; continue; }
     [ -z "$(printf '%s\n' "$state" | grep -vE '^\?\? (.*/)?(node_modules|\.next)/?$' | grep -v '^$')" ] || { keep "has changes"; continue; }
